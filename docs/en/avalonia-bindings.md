@@ -62,18 +62,25 @@ a `PropertyChanged` notification.
 
 `Source` accepts any `IObservable<string?>`, including
 `LinguaObservableString.FromLiteral(...)` and formatted streams created with
-`CreateFormat().Arg(...).Build()`. Assigning the same source instance does not
-resubscribe. A null source is rejected, but null text values are supported.
+`CreateFormat().Arg(...).Build()`. Assigning the same source instance while it is
+connected does not resubscribe. A null source is rejected, but null text values
+are supported.
 
 The container connects to the source on its first subscription and disconnects
 when its last observer leaves. Multiple observers share one source subscription.
-For a custom source that does not emit immediately, it waits for the first value.
-Until then, new subscribers do not receive cached text from the previous source;
-an existing UI retains its last displayed text. Source completion and errors do
-not terminate the container or prevent later switches, matching the formatting
-container's treatment of long-lived localization streams. Notifications are
-serialized without a UI dispatcher; concurrent and reentrant updates queue behind
-an ongoing notification. Change state and language on the UI thread when binding to UI.
+If a custom source emits more than once before its `Subscribe` call returns, the
+container publishes only the latest of those values. If it has not emitted yet,
+new subscribers do not receive cached text from the previous source; an existing
+UI retains its last displayed text.
+
+The container ignores the source's `OnCompleted` and `OnError` notifications so
+it can still switch sources. If the source's `Subscribe` call itself throws, the
+exception reaches the caller that initiated the connection. Other observers that
+joined while that connection was in progress receive `OnError` and are removed.
+Existing observers stay registered; reassign the selected source to retry.
+Notifications are serialized without a UI dispatcher; concurrent and reentrant
+updates queue behind an ongoing notification. Change state and language on the UI
+thread when binding to UI.
 
 ## `TranslateExtension` markup extension
 

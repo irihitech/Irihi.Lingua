@@ -106,6 +106,44 @@ public class LinguaFormatRegressionTests
     }
 
     [Fact]
+    public async Task ConcurrentUpdate_ThrowingObserverDoesNotAbortAnUnrelatedSubscribe()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var source = new FormatSource(useRefresh: false);
+        using var throwing = source.Formatted.Subscribe(new Observer(value =>
+        {
+            if (value == "1")
+                throw new InvalidOperationException();
+        }));
+        var initialEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseInitial = new ManualResetEventSlim();
+        var received = new List<string?>();
+        var subscribing = Task.Run(() => source.Formatted.Subscribe(new Observer(value =>
+        {
+            if (value == "0")
+            {
+                initialEntered.SetResult();
+                Assert.True(releaseInitial.Wait(TimeSpan.FromSeconds(10), cancellationToken));
+            }
+            received.Add(value);
+        })), cancellationToken);
+        try
+        {
+            await initialEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            await Task.Run(() => source.Push(1), cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+        finally
+        {
+            releaseInitial.Set();
+        }
+
+        using var subscription = await subscribing.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        source.Push(2);
+        Assert.Equal(new[] { "0", "1", "2" }, received);
+    }
+
+    [Fact]
     public void ReentrantSubscription_ReceivesInitialValueBeforeLaterUpdates()
     {
         var source = new FormatSource(useRefresh: false);
@@ -146,6 +184,61 @@ public class LinguaFormatRegressionTests
         source.Push(2);
 
         Assert.Empty(received);
+    }
+
+    [Fact]
+    public void ObserverThrows_QueuedReplayAndUpdatesAreStillDelivered()
+    {
+        var source = new FormatSource(useRefresh: false);
+        var error = new InvalidOperationException();
+        var existing = new List<string?>();
+        var joined = new List<string?>();
+        IDisposable? nested = null;
+        using var first = source.Formatted.Subscribe(new Observer(value =>
+        {
+            if (value != "1")
+                return;
+            nested = source.Formatted.Subscribe(new Observer(joined.Add));
+            source.Push(2);
+            throw error;
+        }));
+        using var second = source.Formatted.Subscribe(new Observer(existing.Add));
+
+        try
+        {
+            Assert.Same(error, Assert.Throws<InvalidOperationException>(() => source.Push(1)));
+            Assert.Equal(new[] { "0", "1", "2" }, existing);
+            Assert.Equal(new[] { "1", "2" }, joined);
+        }
+        finally
+        {
+            nested?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void RefreshGetterThrows_ReentrantUpdateIsStillDelivered()
+    {
+        var count = new LinguaObservable<int>("", 0);
+        var failRefresh = false;
+        var error = new InvalidOperationException();
+        var formatted = new FakeLinguaManager().CreateFormat("{0}: {1}")
+            .Arg(count)
+            .Arg(() =>
+            {
+                if (!failRefresh)
+                    return "items";
+                count.OnNext(1);
+                throw error;
+            })
+            .Build();
+        var received = new List<string?>();
+        using var subscription = formatted.Subscribe(new Observer(received.Add));
+
+        failRefresh = true;
+        Assert.Same(error, Assert.Throws<InvalidOperationException>(() => formatted.Refresh()));
+
+        Assert.Equal(new[] { "0: items", "1: items" }, received);
     }
 
     [Fact]

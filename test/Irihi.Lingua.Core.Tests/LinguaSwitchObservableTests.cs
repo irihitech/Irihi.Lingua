@@ -200,6 +200,79 @@ public class LinguaSwitchObservableTests
         }
     }
 
+    [Fact]
+    public void SourceEmittingSeveralValuesDuringAttachment_PublishesOnlyTheLatestPrime()
+    {
+        var source = new TrackingSource("first");
+        source.DuringSubscribe = () => source.Push("latest");
+        var text = new LinguaSwitchObservable(LinguaObservableString.FromLiteral("old"));
+        var received = new List<string?>();
+        using var subscription = text.Subscribe(new Observer(received.Add));
+
+        text.Source = source;
+        source.Push("next");
+        source.Push("last");
+
+        Assert.Equal(new[] { "old", "latest", "next", "last" }, received);
+    }
+
+    [Fact]
+    public async Task ConcurrentFormattedUpdates_CanSwitchToEachOthersSources()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var manager = new FakeLinguaManager()
+            .Add(CultureInfo.InvariantCulture, ("First", "First: {0}"), ("Second", "Second: {0}"));
+        var firstCount = new LinguaObservable<int>("", 1);
+        var secondCount = new LinguaObservable<int>("", 1);
+        var firstFormat = manager.Keys("First").CreateFormat().Arg(firstCount).Build();
+        var secondFormat = manager.Keys("Second").CreateFormat().Arg(secondCount).Build();
+        var first = new LinguaSwitchObservable(firstFormat);
+        var second = new LinguaSwitchObservable(secondFormat);
+        var firstValues = new List<string?>();
+        var secondValues = new List<string?>();
+        using var readyToSwitch = new Barrier(2);
+
+        void Receive(LinguaSwitchObservable text, LinguaFormatObservable next,
+            List<string?> values, string trigger, string? value)
+        {
+            values.Add(value);
+            if (value != trigger)
+                return;
+            Assert.True(readyToSwitch.SignalAndWait(TimeSpan.FromSeconds(10), cancellationToken));
+            text.Source = next;
+        }
+
+        var firstSubscription = first.Subscribe(new Observer(value =>
+            Receive(first, secondFormat, firstValues, "First: 2", value)));
+        var secondSubscription = second.Subscribe(new Observer(value =>
+            Receive(second, firstFormat, secondValues, "Second: 2", value)));
+        var updateFirst = Task.Factory.StartNew(() => firstCount.OnNext(2), cancellationToken,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var updateSecond = Task.Factory.StartNew(() => secondCount.OnNext(2), cancellationToken,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var updates = Task.WhenAll(updateFirst, updateSecond);
+        try
+        {
+            await updates.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            Assert.Same(secondFormat, first.Source);
+            Assert.Same(firstFormat, second.Source);
+
+            firstCount.OnNext(3);
+            secondCount.OnNext(3);
+            Assert.Equal(new[] { "First: 1", "First: 2", "Second: 2", "Second: 3" }, firstValues);
+            Assert.Equal(new[] { "Second: 1", "Second: 2", "First: 2", "First: 3" }, secondValues);
+        }
+        finally
+        {
+            // If the updates deadlocked, disposing would try to take the same locks.
+            if (updates.IsCompleted)
+            {
+                firstSubscription.Dispose();
+                secondSubscription.Dispose();
+            }
+        }
+    }
+
     [Theory]
     [InlineData("subscribe")]
     [InlineData("switch")]
@@ -213,8 +286,8 @@ public class LinguaSwitchObservableTests
         var formatted = manager.Keys("Count").CreateFormat().Arg(count).Build();
         using var updateEntered = new ManualResetEventSlim();
         using var releaseUpdate = new ManualResetEventSlim();
-        // This observer pauses delivery while the formatter holds its own gate,
-        // before it calls into the switch container on the update thread.
+        // This observer pauses delivery before the formatter calls into the
+        // switch container on the update thread.
         using var formatterSubscription = formatted.Subscribe(new Observer(value =>
         {
             if (value != "Items: 2")
@@ -422,6 +495,88 @@ public class LinguaSwitchObservableTests
     }
 
     [Fact]
+    public void ObserverThrowingAfterReentrantSwitch_DoesNotDropNotifications()
+    {
+        var source = LinguaObservableString.FromLiteral("A");
+        var text = new LinguaSwitchObservable(source);
+        var error = new InvalidOperationException();
+        var first = new List<string?>();
+        var second = new List<string?>();
+        using var a = text.Subscribe(new Observer(value =>
+        {
+            first.Add(value);
+            if (value != "A2")
+                return;
+            text.Source = LinguaObservableString.FromLiteral("B");
+            throw error;
+        }));
+        using var b = text.Subscribe(new Observer(second.Add));
+
+        Assert.Same(error, Assert.Throws<InvalidOperationException>(() => source.OnNext("A2")));
+
+        Assert.Equal(new[] { "A", "A2", "B" }, first);
+        Assert.Equal(first, second);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedAttachment_NotifiesJoiningObservers_AndPreservesExistingObservers(bool switching)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var error = new InvalidOperationException();
+        var source = new LifecycleSource(new TrackingSource("new"));
+        var text = new LinguaSwitchObservable(switching ? LinguaObservableString.FromLiteral("old") : source);
+        var existingValues = new List<string?>();
+        using var existing = switching ? text.Subscribe(new Observer(existingValues.Add)) : null;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        source.BeforeSubscribe = () =>
+        {
+            entered.SetResult();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(10), cancellationToken));
+            throw error;
+        };
+
+        var initiatingValues = new List<string?>();
+        var attaching = Task.Run(() => Record.Exception(() =>
+        {
+            if (switching)
+                text.Source = source;
+            else
+                text.Subscribe(new Observer(initiatingValues.Add)).Dispose();
+        }), cancellationToken);
+        var joinedValues = new List<string?>();
+        var joinedErrors = new List<Exception>();
+        IDisposable? joined;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            joined = await Task.Run(() => text.Subscribe(new Observer(joinedValues.Add, joinedErrors.Add)),
+                cancellationToken).WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        using var cleanup = joined;
+        Assert.Same(error, await attaching.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken));
+        Assert.Same(error, Assert.Single(joinedErrors));
+
+        source.BeforeSubscribe = null;
+        text.Source = source;
+        var retryValues = new List<string?>();
+        using var retry = text.Subscribe(new Observer(retryValues.Add));
+
+        Assert.Empty(joinedValues);
+        Assert.Empty(initiatingValues);
+        Assert.Equal(new[] { "new" }, retryValues);
+        if (switching)
+            Assert.Equal(new[] { "old", "new" }, existingValues);
+    }
+
+    [Fact]
     public void ThrowingSourceSubscription_CanBeRetried()
     {
         var source = new TrackingSource("B") { ThrowOnSubscribe = true };
@@ -517,10 +672,10 @@ public class LinguaSwitchObservableTests
         Assert.Same(source, text.Source);
     }
 
-    private sealed class Observer(Action<string?> onNext) : IObserver<string?>
+    private sealed class Observer(Action<string?> onNext, Action<Exception>? onError = null) : IObserver<string?>
     {
         public void OnNext(string? value) => onNext(value);
-        public void OnError(Exception error) { }
+        public void OnError(Exception error) => onError?.Invoke(error);
         public void OnCompleted() { }
     }
 
