@@ -240,19 +240,27 @@ public sealed class LinguaFormatObservable : IObservable<string?>
         var canDrain = !Monitor.IsEntered(_gate);
         bool shouldDrain;
 
-        lock (_gate)
+        try
         {
-            foreach (var (change, index) in _propertyArgs)
+            lock (_gate)
             {
-                if (!ReferenceEquals(sender, change.Source) ||
-                    (!wildcard && e.PropertyName != change.PropertyName))
-                    continue;
+                foreach (var (change, index) in _propertyArgs)
+                {
+                    if (!ReferenceEquals(sender, change.Source) ||
+                        (!wildcard && e.PropertyName != change.PropertyName))
+                        continue;
 
-                _currentArgs[index] = change.Getter();
+                    _currentArgs[index] = change.Getter();
+                }
+
+                EnqueueIfChangedCore();
+                shouldDrain = canDrain && TryStartDrainingCore();
             }
-
-            EnqueueIfChangedCore();
-            shouldDrain = canDrain && TryStartDrainingCore();
+        }
+        catch
+        {
+            DrainAfterFailedMutation();
+            throw;
         }
         if (shouldDrain)
             DrainNotifications();

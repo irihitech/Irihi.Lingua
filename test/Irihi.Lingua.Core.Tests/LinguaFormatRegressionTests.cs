@@ -376,6 +376,33 @@ public class LinguaFormatRegressionTests
         Assert.Equal(new[] { "2", "3" }, received);
     }
 
+    [Fact]
+    public void PropertyGetterThrows_AfterReentrantArgumentPush_DrainsQueuedUpdate()
+    {
+        var model = new PropertyModel { Value = 1 };
+        var argument = new LinguaObservable<int>("argument", 0);
+        var shouldThrow = false;
+        var received = new List<string?>();
+        var formatted = new FakeLinguaManager().CreateFormat("{0}/{1}")
+            .Arg(model, nameof(PropertyModel.Value), _ =>
+            {
+                if (shouldThrow)
+                {
+                    argument.OnNext(2);
+                    throw new InvalidOperationException("Property read failed.");
+                }
+                return model.Value;
+            })
+            .Arg(argument)
+            .Build();
+        using var subscription = formatted.Subscribe(new Observer(received.Add));
+
+        shouldThrow = true;
+        Assert.Throws<InvalidOperationException>(() => model.Raise(nameof(PropertyModel.Value)));
+
+        Assert.Equal(new[] { "1/0", "1/2" }, received);
+    }
+
     private sealed class FormatSource
     {
         private readonly bool _useRefresh;
