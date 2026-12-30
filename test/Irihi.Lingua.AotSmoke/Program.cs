@@ -101,14 +101,21 @@ public static class Program
         var codeResult = view.FindControl<TextBlock>("CodeResult")!;
         Equal("Value: 1.5", xamlResult.Text, "compiled FormatTranslate XAML initial");
         Equal("Value: 1.5", codeResult.Text, "compiled observable binding initial");
+        var switchResult = view.FindControl<TextBlock>("SwitchResult")!;
+        Equal("Idle", switchResult.Text, "switch initial literal");
+        viewModel.ActionText.Source = viewModel.Formatted;
+        Dispatcher.UIThread.RunJobs();
+        Equal("Value: 1.5", switchResult.Text, "switch to formatted source");
         viewModel.Value = 2.5m;
         Dispatcher.UIThread.RunJobs();
         Equal("Value: 2.5", xamlResult.Text, "compiled FormatTranslate property update");
         Equal("Value: 2.5", codeResult.Text, "compiled observable property update");
+        Equal("Value: 2.5", switchResult.Text, "switch property update");
         manager.UpdateCulture(fr);
         Dispatcher.UIThread.RunJobs();
         Equal("Value: 2,5", xamlResult.Text, "XAML culture signal");
         Equal("Value: 2,5", codeResult.Text, "C# format culture change");
+        Equal("Value: 2,5", switchResult.Text, "switch culture update");
         foreach (var missingKey in new[] { false, true })
         {
             var extension = new FormatTranslateExtension
@@ -157,6 +164,7 @@ public sealed class SmokeModel : INotifyPropertyChanged
     private decimal _value;
     public event PropertyChangedEventHandler? PropertyChanged;
     public IObservable<string?> Formatted { get; }
+    public LinguaSwitchObservable ActionText { get; } = new(LinguaObservableString.FromLiteral("Idle"));
 
     public SmokeModel() =>
         Formatted = SmokeManager.Keys.NumberTemplate.CreateFormat()

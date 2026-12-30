@@ -1,4 +1,4 @@
-using System.Runtime.ExceptionServices;
+using Subscription = Irihi.Lingua.StringObservers.Subscription;
 
 namespace Irihi.Lingua;
 
@@ -30,22 +30,20 @@ namespace Irihi.Lingua;
 /// </remarks>
 public sealed class LinguaSwitchObservable : IObservable<string?>
 {
-    // This gate protects state only. Never call upstream or downstream code
-    // while holding it: either one can reenter the container.
-    private readonly object _gate = new();
-    private readonly Queue<(ObserverSubscription[] Observers, string? Value, Exception? Error)> _notifications = new();
+    private readonly StringObservers _observers;
     private IObservable<string?> _source;
-    private ObserverSubscription[] _observers = [];
-    private SourceObserver? _active;
-    private bool _hasValue;
-    private string? _value;
-    private bool _notifying;
+    private Connection? _active;
+
+    // Registrations are appended. Only the suffix after the established
+    // registrations is waiting for a first successful connection.
+    private int _established;
 
     /// <summary>Creates a container with the initially selected source.</summary>
     /// <exception cref="ArgumentNullException">The source is null.</exception>
     public LinguaSwitchObservable(IObservable<string?> source)
     {
         ArgumentNullException.ThrowIfNull(source);
+        _observers = new StringObservers(Unsubscribe);
         _source = source;
     }
 
@@ -59,25 +57,27 @@ public sealed class LinguaSwitchObservable : IObservable<string?>
     /// <exception cref="ArgumentNullException">The assigned source is null.</exception>
     public IObservable<string?> Source
     {
-        get { lock (_gate) return _source; }
+        get { lock (_observers) return _source; }
         set
         {
             ArgumentNullException.ThrowIfNull(value);
             IDisposable? previous;
-            lock (_gate)
+            lock (_observers)
             {
-                if (ReferenceEquals(_source, value) && (_active is not null || _observers.Length == 0))
+                if (ReferenceEquals(_source, value) && (_active != null || _observers.Count == 0))
                     return;
 
                 _source = value;
-                previous = DetachCore();
+                previous = Detach();
             }
 
+            // Dispose can itself select another source, so check again afterwards.
             previous?.Dispose();
-            // Disposal can reenter and select another source. Attach only the
-            // current selection, and only if nobody has already attached it.
-            AttachCurrent();
-            DrainNotifications();
+            Connection? connection;
+            lock (_observers)
+                connection = BeginAttachment();
+            if (connection != null)
+                Attach(connection);
         }
     }
 
@@ -88,224 +88,144 @@ public sealed class LinguaSwitchObservable : IObservable<string?>
     public IDisposable Subscribe(IObserver<string?> observer)
     {
         ArgumentNullException.ThrowIfNull(observer);
-        var subscription = new ObserverSubscription(this, observer);
-        (SourceObserver Active, IObservable<string?> Source)? attachment;
-        lock (_gate)
+        var subscription = _observers.Create(observer);
+        Connection? connection;
+        bool drain;
+        lock (_observers)
         {
-            subscription.WaitingForAttachment = _active is not { Initializing: false };
-            _observers = [.. _observers, subscription];
-            // During attachment, the final priming broadcast includes this
-            // subscriber. Replaying here would deliver the initial value twice.
-            if (!subscription.WaitingForAttachment && _hasValue)
-                _notifications.Enqueue(([subscription], _value, null));
-            attachment = BeginAttachmentCore();
+            _observers.Add(subscription);
+            if (_active is { Handle: not null } active)
+            {
+                _established = _observers.Count;
+                if (active.HasValue)
+                    _observers.Enqueue(active.Value, subscription);
+            }
+            connection = BeginAttachment();
+            drain = _observers.TryStartDrain();
         }
+
         try
         {
-            Attach(attachment, subscription);
-            DrainNotifications(subscription);
+            if (connection != null)
+                Attach(connection, subscription);
+            if (drain)
+                _observers.Drain(subscription);
+            return subscription;
         }
         catch
         {
             subscription.Dispose();
             throw;
         }
-        return subscription;
     }
 
-    private void AttachCurrent()
+    private Connection? BeginAttachment()
     {
-        (SourceObserver Active, IObservable<string?> Source)? attachment;
-        lock (_gate)
-            attachment = BeginAttachmentCore();
-        Attach(attachment);
-    }
-
-    private (SourceObserver Active, IObservable<string?> Source)? BeginAttachmentCore()
-    {
-        if (_active is not null || _observers.Length == 0)
+        if (_active != null || _observers.Count == 0)
             return null;
 
-        _active = new SourceObserver(this);
-        return (_active, _source);
+        return _active = new Connection(this, _source);
     }
 
-    private void Attach((SourceObserver Active, IObservable<string?> Source)? attachment,
-        ObserverSubscription? initiator = null)
+    private void Attach(Connection connection, Subscription? initiator = null)
     {
-        if (attachment is not { } pending)
-            return;
-
-        var (active, source) = pending;
-        IDisposable subscription;
+        IDisposable handle;
+        bool drain;
         try
         {
-            subscription = source.Subscribe(active);
+            handle = connection.Source.Subscribe(connection);
         }
         catch (Exception error)
         {
-            lock (_gate)
+            lock (_observers)
             {
-                if (ReferenceEquals(_active, active))
+                if (_active == connection)
                 {
-                    DetachCore();
-                    // Existing observers can retry a source switch. New observers
-                    // must instead learn that their first attachment failed.
-                    var waiting = _observers.Where(o => o.WaitingForAttachment && o != initiator).ToArray();
-                    _observers = _observers.Where(o => !o.WaitingForAttachment).ToArray();
-                    if (waiting.Length > 0)
-                        _notifications.Enqueue((waiting, null, error));
+                    _active = null;
+                    if (initiator != null)
+                        _observers.Remove(initiator);
+                    _observers.FailFrom(_established, error);
                 }
+                drain = _observers.TryStartDrain();
             }
-            try
+
+            if (drain)
             {
-                DrainNotifications();
-            }
-            catch
-            {
-                // Keep the upstream failure even if a downstream observer also throws.
+                try { _observers.Drain(); }
+                catch { /* Preserve the upstream error. */ }
             }
             throw;
         }
 
-        lock (_gate)
+        bool stale;
+        lock (_observers)
         {
-            if (ReferenceEquals(_active, active))
+            stale = _active != connection;
+            if (!stale)
             {
-                active.Subscription = subscription;
-                active.Initializing = false;
-                foreach (var observer in _observers)
-                    observer.WaitingForAttachment = false;
-                if (_hasValue)
-                    _notifications.Enqueue((_observers, _value, null));
-                return;
+                connection.Handle = handle;
+                _established = _observers.Count;
+                if (connection.HasValue)
+                    _observers.Enqueue(connection.Value);
             }
+            drain = _observers.TryStartDrain();
         }
 
-        // The source was replaced or the last observer left before Subscribe
-        // returned. Dispose its late handle without touching the new selection.
-        subscription.Dispose();
+        if (stale)
+            handle.Dispose(); // A newer selection won during Subscribe.
+        if (drain)
+            _observers.Drain(initiator);
     }
 
-    private void OnValue(SourceObserver source, string? value)
-    {
-        lock (_gate)
-        {
-            // Unsubscribing cannot recall an already captured source callback.
-            if (!ReferenceEquals(_active, source))
-                return;
-
-            _value = value;
-            _hasValue = true;
-            if (!source.Initializing)
-                _notifications.Enqueue((_observers, value, null));
-        }
-        DrainNotifications();
-    }
-
-    private void DrainNotifications(ObserverSubscription? subscribing = null)
-    {
-        lock (_gate)
-        {
-            if (_notifying || _notifications.Count == 0)
-                return;
-            _notifying = true;
-        }
-
-        ExceptionDispatchInfo? failure = null;
-        while (true)
-        {
-            (ObserverSubscription[] Observers, string? Value, Exception? Error) notification;
-            lock (_gate)
-            {
-                if (!_notifications.TryDequeue(out notification))
-                {
-                    _notifying = false;
-                    break;
-                }
-            }
-            foreach (var observer in notification.Observers)
-            {
-                try
-                {
-                    if (notification.Error is { } error)
-                        observer.OnAttachmentError(error);
-                    else
-                        observer.OnNext(notification.Value);
-                }
-                catch (Exception error)
-                {
-                    // The initiating caller already gets the attachment failure.
-                    // Do not let an error handler or another subscriber's callback
-                    // throw it back through a successful Subscribe.
-                    if (notification.Error is null && (subscribing is null || ReferenceEquals(observer, subscribing)))
-                        failure ??= ExceptionDispatchInfo.Capture(error);
-                }
-            }
-        }
-        failure?.Throw();
-    }
-
-    private void Unsubscribe(ObserverSubscription subscription)
+    private void Unsubscribe(Subscription subscription)
     {
         IDisposable? previous = null;
-        lock (_gate)
+        lock (_observers)
         {
-            _observers = _observers.Where(o => !ReferenceEquals(o, subscription)).ToArray();
-            if (_observers.Length == 0)
-                previous = DetachCore();
+            var index = _observers.Remove(subscription);
+            if (index >= 0 && index < _established)
+                _established--;
+            if (_observers.Count == 0)
+                previous = Detach();
         }
         previous?.Dispose();
     }
 
-    // Invalidate before releasing the gate, then let the caller dispose outside it.
-    private IDisposable? DetachCore()
+    private IDisposable? Detach()
     {
-        var subscription = _active?.Subscription;
-        if (_active is not null)
-            _active.Subscription = null;
+        var previous = _active?.Handle;
         _active = null;
-        _hasValue = false;
-        _value = null;
-        return subscription;
+        return previous;
     }
 
-    private sealed class SourceObserver(LinguaSwitchObservable parent) : IObserver<string?>
+    private sealed class Connection(LinguaSwitchObservable owner, IObservable<string?> source) : IObserver<string?>
     {
-        // Accessed only while holding the parent's state gate.
-        public IDisposable? Subscription { get; set; }
-        public bool Initializing { get; set; } = true;
-
-        public void OnNext(string? value) => parent.OnValue(this, value);
-        public void OnCompleted() { }
-        public void OnError(Exception error) { }
-    }
-
-    private sealed class ObserverSubscription(LinguaSwitchObservable parent, IObserver<string?> observer) : IDisposable
-    {
-        private int _disposed;
-
-        // Accessed only while holding the parent's state gate.
-        public bool WaitingForAttachment { get; set; }
+        public IObservable<string?> Source { get; } = source;
+        public IDisposable? Handle { get; set; }
+        public bool HasValue { get; private set; }
+        public string? Value { get; private set; }
 
         public void OnNext(string? value)
         {
-            if (Volatile.Read(ref _disposed) == 0)
-                observer.OnNext(value);
+            lock (owner._observers)
+            {
+                if (owner._active != this)
+                    return;
+
+                HasValue = true;
+                Value = value;
+                // Subscribe can push several times. Commit its last value once.
+                if (Handle == null)
+                    return;
+
+                owner._observers.Enqueue(value);
+                if (!owner._observers.TryStartDrain())
+                    return;
+            }
+            owner._observers.Drain();
         }
 
-        public void OnAttachmentError(Exception error)
-        {
-            // The parent already removed this registration. A concurrent Dispose
-            // can still suppress delivery of the terminal notification.
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                observer.OnError(error);
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                parent.Unsubscribe(this);
-        }
+        public void OnCompleted() { }
+        public void OnError(Exception error) { }
     }
 }

@@ -577,6 +577,41 @@ public class LinguaSwitchObservableTests
     }
 
     [Fact]
+    public void FailedSwitch_AfterDisposals_DetachesOnlyObserversStillWaiting()
+    {
+        var text = new LinguaSwitchObservable(LinguaObservableString.FromLiteral("old"));
+        var existing = new List<string?>();
+        var joining = new List<string?>();
+        var errors = new List<Exception>();
+        using var removed = text.Subscribe(new Observer(_ => { }));
+        using var kept = text.Subscribe(new Observer(existing.Add, errors.Add));
+        var source = new LifecycleSource(new TrackingSource("new"));
+        var failure = new InvalidOperationException();
+        IDisposable? pending = null;
+        source.BeforeSubscribe = () =>
+        {
+            using var cancelled = text.Subscribe(new Observer(joining.Add, errors.Add));
+            pending = text.Subscribe(new Observer(joining.Add, errors.Add));
+            removed.Dispose();
+            throw failure;
+        };
+
+        try
+        {
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => text.Source = source));
+            Assert.Same(failure, Assert.Single(errors));
+            source.BeforeSubscribe = null;
+            text.Source = source;
+            Assert.Empty(joining);
+            Assert.Equal(new[] { "old", "new" }, existing);
+        }
+        finally
+        {
+            pending?.Dispose();
+        }
+    }
+
+    [Fact]
     public void ThrowingSourceSubscription_CanBeRetried()
     {
         var source = new TrackingSource("B") { ThrowOnSubscribe = true };

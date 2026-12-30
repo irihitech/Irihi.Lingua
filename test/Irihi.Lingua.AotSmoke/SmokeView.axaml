@@ -13,5 +13,6 @@
       </TextBlock.Text>
     </TextBlock>
     <TextBlock x:Name="CodeResult" Text="{Binding Formatted^}" />
+    <TextBlock x:Name="SwitchResult" Text="{Binding ActionText^}" />
   </StackPanel>
 </UserControl>

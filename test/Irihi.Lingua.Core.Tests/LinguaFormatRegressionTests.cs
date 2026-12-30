@@ -403,6 +403,29 @@ public class LinguaFormatRegressionTests
         Assert.Equal(new[] { "1/0", "1/2" }, received);
     }
 
+    [Fact]
+    public void ArgumentFormattingThrows_ReentrantPushStillReachesObservers()
+    {
+        var argument = new LinguaObservable<object?>("arg", "before");
+        var formatted = new FakeLinguaManager().CreateFormat("{0}").Arg(argument).Build();
+        var received = new List<string?>();
+        using var subscription = formatted.Subscribe(new Observer(received.Add));
+        var error = new InvalidOperationException("Formatting failed.");
+
+        var value = new ThrowingArgument(() => argument.OnNext("after"), error);
+        Assert.Same(error, Assert.Throws<InvalidOperationException>(() => argument.OnNext(value)));
+        Assert.Equal(new[] { "before", "after" }, received);
+    }
+
+    private sealed class ThrowingArgument(Action push, Exception error)
+    {
+        public override string ToString()
+        {
+            push();
+            throw error;
+        }
+    }
+
     private sealed class FormatSource
     {
         private readonly bool _useRefresh;
