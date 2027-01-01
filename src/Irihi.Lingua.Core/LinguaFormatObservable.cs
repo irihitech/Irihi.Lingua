@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
+using Subscription = Irihi.Lingua.StringObservers.Subscription;
 
 namespace Irihi.Lingua;
 
@@ -10,10 +12,10 @@ namespace Irihi.Lingua;
 /// <remarks>
 /// <para>
 /// This is the code-side counterpart of the XAML <c>FormatTranslate</c> markup
-/// extension.  It behaves like a behavior subject: subscribing immediately
-/// emits the formatted result computed from the current values, and every
-/// subsequent change re-emits a recomputed string.  A recompute is triggered
-/// by any of the following events:
+/// extension.  It behaves like a behavior subject: subscribing emits the
+/// formatted result computed from the current values, and every subsequent
+/// change re-emits a recomputed string.  A recompute is triggered by any of
+/// the following events:
 /// </para>
 /// <list type="bullet">
 ///   <item>The format-template observable pushes a new template.</item>
@@ -34,8 +36,8 @@ namespace Irihi.Lingua;
 /// long-lived manager observables.
 /// </para>
 /// <para>
-/// Notifications are serialized. Updates and subscriptions initiated from an
-/// observer callback are queued until the current notification completes.
+/// Notifications are serialized and delivered outside the state gate. Updates
+/// and initial values queued during delivery follow the current notification.
 /// </para>
 /// </remarks>
 public sealed class LinguaFormatObservable : IObservable<string?>
@@ -47,16 +49,9 @@ public sealed class LinguaFormatObservable : IObservable<string?>
     private readonly (PropertyChange Change, int Index)[] _propertyArgs;
     private readonly (Func<object?> Read, int Index)[] _computedArgs;
 
-    // Monitor rather than System.Threading.Lock: attaching subscribes sources
-    // while holding the gate, and the resulting same-thread synchronous
-    // callbacks must be able to reenter it.
-    private readonly object _gate = new();
-    private readonly Queue<(FormatSubscription[] Observers, string Value)> _notifications = new();
-
-    private FormatSubscription[] _observers = [];
+    private readonly StringObservers _observers;
     private bool _attached;
     private bool _attaching;
-    private bool _notifying;
     private string? _currentFormat;
     private string? _lastEmitted;
     private IDisposable? _formatSubscription;
@@ -80,6 +75,7 @@ public sealed class LinguaFormatObservable : IObservable<string?>
         (PropertyChange Change, int Index)[] properties,
         (Func<object?> Read, int Index)[] computedArgs)
     {
+        _observers = new StringObservers(Unsubscribe);
         _manager = manager;
         _format = format;
         _currentArgs = initialArgs;
@@ -89,69 +85,50 @@ public sealed class LinguaFormatObservable : IObservable<string?>
     }
 
     /// <summary>
-    /// Subscribes an observer.  The observer immediately receives the result
-    /// formatted from the current template, arguments and culture, then every
-    /// recomputed value.
+    /// Subscribes an observer. The observer receives the result formatted from
+    /// the current template, arguments and culture, then subsequent updates.
     /// </summary>
     /// <remarks>
-    /// Subscriptions made from an observer callback receive their initial value
-    /// after the current notification completes.
+    /// The initial value is delivered synchronously when no drain is active.
+    /// During delivery (including reentrant subscriptions), it is queued in order.
     /// </remarks>
     public IDisposable Subscribe(IObserver<string?> observer)
     {
         ArgumentNullException.ThrowIfNull(observer);
-        var subscription = new FormatSubscription(this, observer);
+        var subscription = _observers.Create(observer);
+        Update(subscription, static (self, s) => self.SubscribeCore(s), subscription);
+        return subscription;
+    }
 
-        lock (_gate)
+    private void SubscribeCore(Subscription subscription)
+    {
+        _observers.Add(subscription);
+        if (!_attached)
         {
-            _observers = [.. _observers, subscription];
-            if (!_attached)
-            {
-                // Attach runs while holding the gate so concurrent subscribers
-                // cannot observe half-initialized snapshots.  Source callbacks
-                // fire synchronously inside Subscribe and reenter the gate
-                // (Monitor is reentrant on the same thread); cross-thread
-                // pushes block until attachment completes, so their emit
-                // decision is made after the initial emission.  The
-                // _attaching flag only suppresses the same-thread priming
-                // emissions so the initial value is sent exactly once.
-                _attached = true;
-                _attaching = true;
-                try
-                {
-                    Attach();
-                }
-                catch
-                {
-                    // A throwing source subscription or getter must not leave
-                    // the combiner half-attached: roll the state back so the
-                    // observer is not retained, partial source subscriptions
-                    // are disposed, and a later Subscribe can retry.
-                    DetachSources();
-                    _attached = false;
-                    _observers = RemoveOne(_observers, subscription);
-                    throw;
-                }
-                finally
-                {
-                    _attaching = false;
-                }
-            }
-
-            // Serialize the initial value with all subsequent notifications.
-            _lastEmitted = ComputeCore();
-            try
-            {
-                NotifyCore([subscription], _lastEmitted);
-            }
+            // Initial callbacks populate the snapshot. Only the completed
+            // snapshot is replayed to the subscribing observer.
+            _attached = _attaching = true;
+            try { Attach(); }
             catch
             {
-                subscription.Dispose();
+                _observers.Remove(subscription);
+                _attached = false;
+                DetachSources();
                 throw;
             }
+            finally { _attaching = false; }
         }
 
-        return subscription;
+        try
+        {
+            _lastEmitted = ComputeCore();
+            _observers.Enqueue(_lastEmitted, subscription);
+        }
+        catch
+        {
+            subscription.Dispose();
+            throw;
+        }
     }
 
     private void Attach()
@@ -171,7 +148,7 @@ public sealed class LinguaFormatObservable : IObservable<string?>
             // Wire events before reading snapshots so a concurrent change
             // cannot fall between the initial read and event registration.
             // The caller holds the gate; callbacks from another thread wait
-            // until the initial emission has completed.
+            // until the initial value is queued.
             if (_propertyArgs.Length > 0)
             {
                 _propertyHandler = OnPropertyChanged;
@@ -187,56 +164,60 @@ public sealed class LinguaFormatObservable : IObservable<string?>
         }
     }
 
-    private void OnFormatValue(string? value)
+    // A getter, formatter or source may reenter before returning or throwing.
+    // Only the outermost update may start delivery. Keep the original failure
+    // while finishing any updates already queued by a nested call.
+    private void Update<T>(T state, Action<LinguaFormatObservable, T> change, Subscription? subscribing = null)
     {
-        lock (_gate)
+        var outermost = !Monitor.IsEntered(_observers);
+        bool drain;
+        ExceptionDispatchInfo? failure = null;
+        lock (_observers)
         {
-            _currentFormat = value;
-            EmitIfChangedCore();
+            try { change(this, state); }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
+            drain = outermost && _observers.TryStartDrain();
         }
+
+        if (drain)
+        {
+            try { _observers.Drain(subscribing, detachOnFailure: true); }
+            catch when (failure != null) { /* Preserve the update failure. */ }
+        }
+        failure?.Throw();
     }
 
-    private void OnArgValue(int index, object? value)
+    private void OnFormatValue(string? value) => Update(value, static (self, format) =>
     {
-        lock (_gate)
-        {
-            _currentArgs[index] = value;
-            EmitIfChangedCore();
-        }
-    }
+        self._currentFormat = format;
+        self.EnqueueIfChangedCore();
+    });
 
-    private void OnCultureChanged()
+    private void OnArgValue(int index, object? value) => Update((index, value), static (self, arg) =>
     {
-        lock (_gate)
-        {
-            EmitIfChangedCore();
-        }
-    }
+        self._currentArgs[arg.index] = arg.value;
+        self.EnqueueIfChangedCore();
+    });
 
-    private void OnPropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        // A null/empty property name means "any property may have changed".
-        var wildcard = string.IsNullOrEmpty(e.PropertyName);
+    private void OnCultureChanged() => Update(this, static (self, _) => self.EnqueueIfChangedCore());
 
-        lock (_gate)
+    private void OnPropertyChanged(object? sender, PropertyChangedEventArgs e) =>
+        Update((sender, e.PropertyName), static (self, property) =>
         {
-            foreach (var (change, index) in _propertyArgs)
+            var wildcard = string.IsNullOrEmpty(property.PropertyName);
+            foreach (var (change, index) in self._propertyArgs)
             {
-                if (!ReferenceEquals(sender, change.Source) ||
-                    (!wildcard && e.PropertyName != change.PropertyName))
-                    continue;
-
-                _currentArgs[index] = change.Getter();
+                if (ReferenceEquals(property.sender, change.Source) &&
+                    (wildcard || property.PropertyName == change.PropertyName))
+                    self._currentArgs[index] = change.Getter();
             }
+            self.EnqueueIfChangedCore();
+        });
 
-            EmitIfChangedCore();
-        }
-    }
-
-    // The caller holds _gate through snapshot updates, computation and delivery.
-    private void EmitIfChangedCore()
+    // The caller holds the lock through snapshot updates, computation and queuing.
+    private void EnqueueIfChangedCore()
     {
-        if (_attaching || _observers.Length == 0)
+        if (_attaching || _observers.Count == 0)
             return;
 
         var result = ComputeCore();
@@ -246,34 +227,7 @@ public sealed class LinguaFormatObservable : IObservable<string?>
             return;
 
         _lastEmitted = result;
-        NotifyCore(_observers, result);
-    }
-
-    private void NotifyCore(FormatSubscription[] observers, string value)
-    {
-        if (observers.Length == 0)
-            return;
-
-        _notifications.Enqueue((observers, value));
-        if (_notifying)
-            return;
-
-        // Monitor blocks concurrent pushes. The queue also handles same-thread
-        // reentrancy: finish notifying every observer before sending the next value.
-        _notifying = true;
-        try
-        {
-            while (_notifications.TryDequeue(out var notification))
-            {
-                foreach (var observer in notification.Observers)
-                    observer.OnNext(notification.Value);
-            }
-        }
-        finally
-        {
-            _notifying = false;
-            _notifications.Clear();
-        }
+        _observers.Enqueue(result);
     }
 
     /// <summary>
@@ -289,20 +243,16 @@ public sealed class LinguaFormatObservable : IObservable<string?>
     /// <c>Refresh</c> while nobody is subscribed is safe: the snapshots are
     /// still refreshed and the next subscriber receives the up-to-date value.
     /// </remarks>
-    public void Refresh()
+    public void Refresh() => Update(this, static (self, _) =>
     {
-        lock (_gate)
-        {
-            foreach (var (change, index) in _propertyArgs)
-                _currentArgs[index] = change.Getter();
-            foreach (var (read, index) in _computedArgs)
-                _currentArgs[index] = read();
+        foreach (var (change, index) in self._propertyArgs)
+            self._currentArgs[index] = change.Getter();
+        foreach (var (read, index) in self._computedArgs)
+            self._currentArgs[index] = read();
 
-            var result = ComputeCore();
-            _lastEmitted = result;
-            NotifyCore(_observers, result);
-        }
-    }
+        self._lastEmitted = self.ComputeCore();
+        self._observers.Enqueue(self._lastEmitted);
+    });
 
     private string ComputeCore()
     {
@@ -322,25 +272,15 @@ public sealed class LinguaFormatObservable : IObservable<string?>
         }
     }
 
-    private void Unsubscribe(FormatSubscription observer)
+    private void Unsubscribe(Subscription subscription) => Update(subscription, static (self, s) =>
     {
-        lock (_gate)
-        {
-            // Remove only one occurrence: subscribing the same observer twice
-            // creates two independent registrations, and disposing either one
-            // must not cancel the other.
-            _observers = RemoveOne(_observers, observer);
-            if (_observers.Length > 0 || !_attached)
-                return;
+        self._observers.Remove(s);
+        if (self._observers.Count != 0 || !self._attached)
+            return;
 
-            // Detach under the gate, symmetric with Attach: releasing the lock
-            // first would let a concurrent Subscribe re-attach and overwrite
-            // the subscription fields before this thread disposes them
-            // (killing the new subscriptions and leaking the old ones).
-            _attached = false;
-            DetachSources();
-        }
-    }
+        self._attached = false;
+        self.DetachSources();
+    });
 
     /// <summary>Disposes every source subscription and unwires event handlers.</summary>
     private void DetachSources()
@@ -359,36 +299,6 @@ public sealed class LinguaFormatObservable : IObservable<string?>
                          .Distinct<INotifyPropertyChanged>(ReferenceEqualityComparer.Instance))
                 source.PropertyChanged -= _propertyHandler;
             _propertyHandler = null;
-        }
-    }
-
-    /// <summary>Returns a copy of <paramref name="observers"/> without the first occurrence of <paramref name="observer"/>.</summary>
-    private static FormatSubscription[] RemoveOne(FormatSubscription[] observers, FormatSubscription observer)
-    {
-        var index = Array.FindIndex(observers, o => ReferenceEquals(o, observer));
-        if (index < 0)
-            return observers;
-
-        var result = new FormatSubscription[observers.Length - 1];
-        Array.Copy(observers, result, index);
-        Array.Copy(observers, index + 1, result, index, observers.Length - index - 1);
-        return result;
-    }
-
-    private sealed class FormatSubscription(LinguaFormatObservable parent, IObserver<string?> observer) : IDisposable
-    {
-        private int _disposed;
-
-        public void OnNext(string value)
-        {
-            if (Volatile.Read(ref _disposed) == 0)
-                observer.OnNext(value);
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                parent.Unsubscribe(this);
         }
     }
 
